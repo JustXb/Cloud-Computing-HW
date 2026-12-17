@@ -1,0 +1,26 @@
+#cloud-config
+ssh_pwauth: false
+users:
+  - name: ubuntu
+    shell: /bin/bash
+    groups: [sudo]
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    ssh_authorized_keys:
+      - ${jsonencode(ssh_public_key)}
+package_update: true
+packages: [ca-certificates, curl, openssl]
+runcmd:
+  - |
+    set -eu
+    # Cloud-init may run without a login environment. The installer expects HOME.
+    runuser --login root --shell /bin/bash --command 'set -o pipefail; curl -fsSL https://code-server.dev/install.sh | sh'
+    install -d -m 0700 -o ubuntu -g ubuntu /home/ubuntu/.config/code-server
+    config_file=/home/ubuntu/.config/code-server/config.yaml
+    if [ ! -f "$config_file" ]; then
+      umask 077
+      code_server_password="$(openssl rand -hex 24)"
+      printf 'bind-addr: 127.0.0.1:8080\nauth: password\npassword: %s\ncert: false\n' "$code_server_password" > "$config_file"
+      chown ubuntu:ubuntu "$config_file"
+    fi
+    systemctl enable --now code-server@ubuntu
+    systemctl is-enabled code-server@ubuntu
