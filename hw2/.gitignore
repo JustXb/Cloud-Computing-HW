@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+.venv/
+buffer/
+.env
+.secrets/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+*.tfplan
+ansible/inventory.json
+*authorized_key*.json

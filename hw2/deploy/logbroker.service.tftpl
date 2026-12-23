@@ -1,0 +1,20 @@
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+Group=ubuntu
+StateDirectory=logbroker
+Environment=LOGBROKER_NAME=${backend_name}
+Environment=LOGBROKER_BIND=${backend_ip}
+Environment=LOGBROKER_PORT=8080
+Environment=LOGBROKER_BUFFER_DIR=/var/lib/logbroker/buffer
+Environment=CLICKHOUSE_URL=http://${database_ip}:8123
+ExecStart=/usr/bin/python3 -u /opt/logbroker/logbroker.py
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=multi-user.target
