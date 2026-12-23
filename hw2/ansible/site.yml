@@ -1,0 +1,195 @@
+---
+- name: Wait for the VMs and cloud-init through ProxyJump
+  hosts: all
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Wait for SSH and Python
+      ansible.builtin.wait_for_connection:
+        timeout: 240
+
+    - name: Wait for cloud-init to release the package manager
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+- name: Deploy ClickHouse
+  hosts: clickhouse
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Install Docker
+      ansible.builtin.apt:
+        name: docker.io
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable the Docker service
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Create the persistent ClickHouse directory
+      ansible.builtin.file:
+        path: /var/lib/hw2-clickhouse
+        state: directory
+        mode: "0750"
+
+    - name: Find the ClickHouse container
+      ansible.builtin.command:
+        argv: [docker, container, ls, -aq, --filter, "name=^/clickhouse-server$"]
+      register: clickhouse_existing
+      changed_when: false
+
+    - name: Create ClickHouse when absent
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - -d
+          - --name
+          - clickhouse-server
+          - --restart
+          - unless-stopped
+          - --ulimit
+          - nofile=262144:262144
+          - -e
+          - CLICKHOUSE_SKIP_USER_SETUP=1
+          - -p
+          - "{{ ansible_host }}:8123:8123"
+          - -p
+          - "127.0.0.1:9000:9000"
+          - -v
+          - "/var/lib/hw2-clickhouse:/var/lib/clickhouse"
+          - clickhouse/clickhouse-server:25.8
+      when: not clickhouse_existing.stdout
+
+    - name: Find the running ClickHouse container
+      ansible.builtin.command:
+        argv: [docker, container, ls, -q, --filter, "name=^/clickhouse-server$"]
+      register: clickhouse_running
+      changed_when: false
+
+    - name: Start ClickHouse if stopped
+      ansible.builtin.command: docker start clickhouse-server
+      when: not clickhouse_running.stdout
+
+    - name: Verify ClickHouse accepts queries
+      ansible.builtin.command:
+        argv: [docker, exec, clickhouse-server, clickhouse-client, --query, "SELECT 1"]
+      register: clickhouse_probe
+      until: clickhouse_probe.rc == 0 and clickhouse_probe.stdout == "1"
+      retries: 20
+      delay: 3
+      changed_when: false
+
+- name: Deploy Logbroker backends
+  hosts: logbrokers
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Create the application directory
+      ansible.builtin.file:
+        path: /opt/logbroker
+        state: directory
+        mode: "0755"
+
+    - name: Install the Logbroker application
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../logbroker.py"
+        dest: /opt/logbroker/logbroker.py
+        mode: "0644"
+      notify: Restart Logbroker
+
+    - name: Install the systemd unit
+      ansible.builtin.template:
+        src: logbroker.service.j2
+        dest: /etc/systemd/system/logbroker.service
+        mode: "0644"
+      notify: Restart Logbroker
+
+    - name: Enable Logbroker
+      ansible.builtin.systemd_service:
+        name: logbroker
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Apply pending updates before checking health
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check Logbroker health
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:8080/healthcheck"
+        use_proxy: false
+        return_content: true
+      register: backend_probe
+      until: backend_probe.status == 200 and backend_probe.json.backend == inventory_hostname
+      retries: 10
+      delay: 2
+
+  handlers:
+    - name: Restart Logbroker
+      ansible.builtin.systemd_service:
+        name: logbroker
+        daemon_reload: true
+        state: restarted
+
+- name: Update the NGINX upstream without stopping NGINX
+  hosts: load_balancers
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Install NGINX
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Check each backend from the load balancer
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[item].ansible_host }}:8080/healthcheck"
+        use_proxy: false
+      loop: "{{ groups['logbrokers'] | sort }}"
+
+    - name: Render the Jinja2 configuration and validate it with nginx -t
+      ansible.builtin.template:
+        src: nginx.conf.j2
+        dest: /etc/nginx/nginx.conf
+        mode: "0644"
+        validate: /usr/sbin/nginx -t -c %s
+      notify: Reload NGINX
+
+    - name: Check the installed configuration with nginx -t
+      ansible.builtin.command: /usr/sbin/nginx -t
+      register: nginx_syntax
+      changed_when: false
+
+    - name: Show the nginx -t result
+      ansible.builtin.debug:
+        var: nginx_syntax.stderr_lines
+
+    - name: Ensure NGINX is enabled and running
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: true
+        state: started
+
+    - name: Reload before probing the public service
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check the HTTP listener
+      ansible.builtin.uri:
+        url: http://127.0.0.1/healthcheck
+        use_proxy: false
+
+  handlers:
+    - name: Reload NGINX
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: reloaded

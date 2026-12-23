@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+systemctl enable --now docker
+install -d -m 0750 /var/lib/hw2-clickhouse
+docker run -d --name clickhouse-server \
+  --restart unless-stopped \
+  --ulimit nofile=262144:262144 \
+  -e CLICKHOUSE_SKIP_USER_SETUP=1 \
+  -p ${database_ip}:8123:8123 \
+  -p 127.0.0.1:9000:9000 \
+  --volume /var/lib/hw2-clickhouse:/var/lib/clickhouse \
+  clickhouse/clickhouse-server:25.8
